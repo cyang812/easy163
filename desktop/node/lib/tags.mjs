@@ -1,5 +1,6 @@
+const MAX_ID3_TAG_SIZE = 0x0fffffff;
 const MAX_FLAC_BLOCK_LEN = 0xffffff;
-const MAX_FLAC_COVER_BYTES = MAX_FLAC_BLOCK_LEN - 64;
+const MAX_FLAC_COVER_BYTES = 16 * 1024 * 1024 - 64;
 const FLAC_VENDOR = 'ncm-convert';
 
 function hasTextMetadata(meta) {
@@ -81,17 +82,33 @@ export function applyMp3Tags(audio, meta, cover) {
   }
 
   const frames = [];
+  let totalLen = 0;
   if (meta && meta.title) {
-    frames.push(buildId3TextFrame('TIT2', meta.title));
+    const f = buildId3TextFrame('TIT2', meta.title);
+    frames.push(f);
+    totalLen += f.length;
   }
   if (meta && meta.artist) {
-    frames.push(buildId3TextFrame('TPE1', meta.artist));
+    const f = buildId3TextFrame('TPE1', meta.artist);
+    frames.push(f);
+    totalLen += f.length;
   }
   if (meta && meta.album) {
-    frames.push(buildId3TextFrame('TALB', meta.album));
+    const f = buildId3TextFrame('TALB', meta.album);
+    frames.push(f);
+    totalLen += f.length;
   }
   if (wantCover) {
-    frames.push(buildId3ApicFrame(cover));
+    const apicFrameLen = 14 + Buffer.byteLength(cover.mime, 'ascii') + cover.data.length;
+    if (totalLen + apicFrameLen <= MAX_ID3_TAG_SIZE) {
+      const f = buildId3ApicFrame(cover);
+      frames.push(f);
+      totalLen += f.length;
+    }
+  }
+
+  if (frames.length === 0 || totalLen > MAX_ID3_TAG_SIZE) {
+    return audio;
   }
 
   const framesBuf = Buffer.concat(frames);

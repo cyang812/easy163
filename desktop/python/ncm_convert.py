@@ -109,6 +109,15 @@ def _collect_ncm_files(
                     pass
                 continue
             if entry.is_dir(follow_symlinks=False):
+                if getattr(entry, "is_junction", lambda: False)():
+                    continue
+                if sys.platform == "win32":
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            continue
+                    except OSError:
+                        continue
                 if recursive:
                     _collect_ncm_files(full_path, recursive, files, errors)
                 continue

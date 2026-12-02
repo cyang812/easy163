@@ -547,8 +547,8 @@ class TestNcmPython(unittest.TestCase):
             self.assertEqual(warnings_bad, ["invalid metadata (continuing without tags)"])
             self.assertEqual(out_bad.read_bytes(), mpeg_payload)
 
-            # 3. apply_flac_tags oversized cover (> 16_777_215 - 64 bytes) -> warns and omits PICTURE
-            huge_cover = b"\x22" * (16_777_215 - 63)
+            # 3. apply_flac_tags oversized cover (> 16 MiB - 64 B) -> warns and omits PICTURE
+            huge_cover = b"\x22" * (16 * 1024 * 1024 - 63)
             tagged_buf, flac_warn = apply_flac_tags(
                 flac_audio,
                 {"title": "Big Cover Song", "artist": "Artist", "album": ""},

@@ -1,7 +1,8 @@
 use crate::ncm::NcmMeta;
 
+const MAX_ID3_TAG_SIZE: usize = 0x0FFF_FFFF;
 const MAX_FLAC_BLOCK_LEN: usize = 0x00FF_FFFF;
-const MAX_FLAC_COVER_BYTES: usize = MAX_FLAC_BLOCK_LEN - 64;
+const MAX_FLAC_COVER_BYTES: usize = 16 * 1024 * 1024 - 64;
 const FLAC_VENDOR: &[u8] = b"ncm-convert";
 
 fn has_text_metadata(meta: Option<&NcmMeta>) -> bool {
@@ -101,8 +102,17 @@ pub fn apply_mp3_tags(
     }
     if let Some((data, mime)) = cover {
         if !data.is_empty() {
-            append_id3_apic_frame(&mut frames, data, mime);
+            let apic_frame_len = 14usize
+                .saturating_add(mime.len())
+                .saturating_add(data.len());
+            if frames.len().saturating_add(apic_frame_len) <= MAX_ID3_TAG_SIZE {
+                append_id3_apic_frame(&mut frames, data, mime);
+            }
         }
+    }
+
+    if frames.is_empty() || frames.len() > MAX_ID3_TAG_SIZE {
+        return audio.to_vec();
     }
 
     let payload = strip_leading_id3v2(audio);
@@ -357,7 +367,7 @@ mod tests {
         assert_eq!(&tagged[pos..], &[0xFF, 0xF8, 0x69, 0x00, 0xAA, 0xBB]);
 
         // Oversized cover (> 16 MiB - 64 B) produces warning and skips PICTURE
-        let big = vec![0xFFu8; 0xFFFFFF - 63];
+        let big = vec![0xFFu8; 16 * 1024 * 1024 - 63];
         let (tagged_big, warn_big) = apply_flac_tags(&flac, Some(&meta), Some((&big, "image/jpeg")));
         assert_eq!(
             warn_big.as_deref(),

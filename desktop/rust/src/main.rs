@@ -86,10 +86,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> CliOptions {
     opts
 }
 
-fn is_ncm_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map_or(false, |e| e.eq_ignore_ascii_case("ncm"))
+fn is_ncm_filename(path: &Path) -> bool {
+    path.file_name().map_or(false, |name| {
+        let s = name.to_string_lossy();
+        s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".ncm")
+    })
 }
 
 fn collect_ncm_files(
@@ -126,7 +127,7 @@ fn collect_ncm_files(
         if file_type.is_symlink() {
             // Ignore symlinks to directories to prevent loops; allow file symlinks only if .ncm
             if let Ok(meta) = fs::metadata(&full_path) {
-                if meta.is_file() && is_ncm_extension(&full_path) {
+                if meta.is_file() && is_ncm_filename(&full_path) {
                     files.push(full_path);
                 }
             }
@@ -138,27 +139,24 @@ fn collect_ncm_files(
             }
             continue;
         }
-        if file_type.is_file() && is_ncm_extension(&full_path) {
+        if file_type.is_file() && is_ncm_filename(&full_path) {
             files.push(full_path);
         }
     }
 }
 
 fn sort_paths(paths: &mut [PathBuf]) {
-    paths.sort_by(|a, b| {
-        let sa = a.to_string_lossy();
-        let sb = b.to_string_lossy();
-        #[cfg(windows)]
-        {
-            sa.to_lowercase()
-                .cmp(&sb.to_lowercase())
-                .then_with(|| sa.cmp(&sb))
-        }
-        #[cfg(not(windows))]
-        {
-            sa.cmp(&sb)
-        }
-    });
+    #[cfg(windows)]
+    {
+        paths.sort_by_cached_key(|p| {
+            let s = p.to_string_lossy().into_owned();
+            (s.to_lowercase(), s)
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        paths.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    }
 }
 
 struct Counters {

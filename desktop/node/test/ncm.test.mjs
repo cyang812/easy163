@@ -455,8 +455,8 @@ test('test_missing_metadata_and_zero_cover', () => {
     assert.deepEqual(resBad.warnings, ['invalid metadata (continuing without tags)']);
     assert.deepEqual(fs.readFileSync(resBad.outputPath), mpegPayload);
 
-    // 3. applyFlacTags oversized cover (> 16_777_215 - 64 bytes) -> warns and omits PICTURE
-    const hugeCover = Buffer.alloc(16_777_215 - 63, 0x22);
+    // 3. applyFlacTags oversized cover (> 16 MiB - 64 B) -> warns and omits PICTURE
+    const hugeCover = Buffer.alloc(16 * 1024 * 1024 - 63, 0x22);
     const flacRes = applyFlacTags(
       flacAudio,
       { title: 'Big Cover Song', artist: 'Artist', album: '' },

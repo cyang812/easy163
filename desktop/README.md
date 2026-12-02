@@ -65,7 +65,8 @@ node desktop/node/ncm-convert.mjs --no-recursive "D:\Music\CloudMusic"
 python desktop/python/ncm_convert.py --no-tags "D:\Music\CloudMusic"
 
 # Convert a filename starting with `-` using `--`
-desktop\rust\target\release\ncm-convert.exe -- -track.ncm
+# (In PowerShell, quote `"--"` so PowerShell passes it through to the CLI)
+desktop\rust\target\release\ncm-convert.exe "--" -track.ncm
 ```
 
 ## Shared CLI Reference
@@ -109,7 +110,7 @@ Options may appear before, after, or mixed with `<path>` arguments.
 
 ## Running Tests
 
-Run each implementation's unit tests plus the cross-implementation parity suite (from the repository root):
+Run each implementation's unit tests plus `desktop/tests/test_all.py` (which verifies byte-for-byte parity across all three CLIs) from the repository root:
 
 ```powershell
 node --test desktop/node/test/ncm.test.mjs

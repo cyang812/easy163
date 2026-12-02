@@ -87,6 +87,8 @@ def _decode_metadata(raw_meta: bytes) -> dict:
                 artist_names.append(pair[0])
     artist = "/".join(artist_names)
     album = parsed["album"] if isinstance(parsed.get("album"), str) else ""
+    for val in (title, artist, album):
+        val.encode("utf-8")
     fmt = ""
     raw_format = parsed.get("format")
     if isinstance(raw_format, str):
@@ -211,6 +213,17 @@ def _decrypt_chunk(chunk: bytes, stream_key: bytes, stream_mod: int) -> tuple[by
     return decrypted, (stream_mod + n) & 0xFF
 
 
+def _is_same_file(input_path: Path, output_path: Path) -> bool:
+    try:
+        if output_path.exists() and os.path.samefile(input_path, output_path):
+            return True
+    except OSError:
+        pass
+    in_resolved = os.path.normcase(os.path.realpath(input_path))
+    out_resolved = os.path.normcase(os.path.realpath(output_path))
+    return in_resolved == out_resolved
+
+
 def convert_ncm_file(
     input_path: Path | str,
     overwrite: bool = False,
@@ -219,35 +232,38 @@ def convert_ncm_file(
     in_path = Path(input_path)
     tmp_path: Path | None = None
 
-    with in_path.open("rb") as fh:
-        file_size = os.fstat(fh.fileno()).st_size
-        header = parse_ncm_header(fh, file_size)
-        stream_key: bytes = header["stream_key"]
-        meta: dict | None = header["meta"]
-        cover: tuple[bytes, str] | None = header["cover"]
-        audio_offset: int = header["audio_offset"]
-        warnings: list[str] = header["warnings"]
+    try:
+        with in_path.open("rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
+            header = parse_ncm_header(fh, file_size)
+            stream_key: bytes = header["stream_key"]
+            meta: dict | None = header["meta"]
+            cover: tuple[bytes, str] | None = header["cover"]
+            audio_offset: int = header["audio_offset"]
+            warnings: list[str] = header["warnings"]
 
-        fh.seek(audio_offset)
-        first_raw = fh.read(_CHUNK_SIZE)
-        if not first_raw:
-            raise ValueError("empty audio payload")
-        first_chunk, stream_mod = _decrypt_chunk(first_raw, stream_key, 0)
+            fh.seek(audio_offset)
+            first_raw = fh.read(_CHUNK_SIZE)
+            if not first_raw:
+                raise ValueError("empty audio payload")
+            first_chunk, stream_mod = _decrypt_chunk(first_raw, stream_key, 0)
 
-        audio_format = detect_format(first_chunk, meta["format"] if meta else "")
-        output_name = f"{in_path.stem}.{audio_format}"
-        output_path = in_path.parent / output_name
+            audio_format = detect_format(first_chunk, meta["format"] if meta else "")
+            output_name = f"{in_path.stem}.{audio_format}"
+            output_path = in_path.parent / output_name
 
-        if not overwrite and output_path.exists():
-            return "skip", output_path, warnings
+            if _is_same_file(in_path, output_path):
+                raise ValueError("refusing to overwrite input file")
 
-        need_tags = not no_tags and (
-            bool(meta and (meta.get("title") or meta.get("artist") or meta.get("album")))
-            or bool(cover and cover[0])
-        )
+            if not overwrite and output_path.exists():
+                return "skip", output_path, warnings
 
-        tmp_path = in_path.parent / f"{output_name}.tmp.{os.getpid()}"
-        try:
+            need_tags = not no_tags and (
+                bool(meta and (meta.get("title") or meta.get("artist") or meta.get("album")))
+                or bool(cover and cover[0])
+            )
+
+            tmp_path = in_path.parent / f"{output_name}.tmp.{os.getpid()}"
             with tmp_path.open("wb") as out_fh:
                 if not need_tags:
                     out_fh.write(first_chunk)
@@ -274,13 +290,13 @@ def convert_ncm_file(
                         final_audio = apply_mp3_tags(raw_audio, meta, cover)
                     out_fh.write(final_audio)
 
-            os.replace(tmp_path, output_path)
-            tmp_path = None
-            return "ok", output_path, warnings
-        except Exception:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
+        os.replace(tmp_path, output_path)
+        tmp_path = None
+        return "ok", output_path, warnings
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise

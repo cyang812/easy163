@@ -154,6 +154,7 @@ def build_ncm(
     rc4_key: bytes = b"0123456789abcdef-parity-key",
     meta_json: str | None = None,
     meta_obj: dict | None = None,
+    raw_meta_plain: bytes | None = None,
     cover_data: bytes = b"",
     cover_frame_len: int | None = None,
     audio_data: bytes = bytes([0xFF, 0xFB, 0x90, 0x64, 0x10, 0x20, 0x30, 0x40]),
@@ -168,12 +169,16 @@ def build_ncm(
     parts.append(key_enc)
 
     # Metadata block
-    if meta_json is None and meta_obj is not None:
-        meta_json = json.dumps(meta_obj, ensure_ascii=False)
-    if meta_json is None:
+    if raw_meta_plain is not None:
+        meta_plain = raw_meta_plain
+    else:
+        if meta_json is None and meta_obj is not None:
+            meta_json = json.dumps(meta_obj, ensure_ascii=False)
+        meta_plain = None if meta_json is None else ("music:" + meta_json).encode("utf-8")
+
+    if meta_plain is None:
         parts.append(struct.pack("<I", 0))
     else:
-        meta_plain = ("music:" + meta_json).encode("utf-8")
         meta_b64 = base64.b64encode(aes128_ecb_encrypt_pkcs7(meta_plain, META_KEY))
         meta_raw = _xor_bytes(b"163 key(Don't modify):" + meta_b64, 0x63)
         parts.append(struct.pack("<I", len(meta_raw)))
@@ -344,6 +349,7 @@ def run_cli(
     args: list[str],
     *,
     cwd: Path | None = None,
+    timeout: float | None = None,
 ) -> tuple[int, str, str]:
     if impl == "node":
         cmd = ["node", str(NODE_CLI), *args]
@@ -359,6 +365,7 @@ def run_cli(
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         check=False,
+        timeout=timeout,
     )
     return (
         proc.returncode,
@@ -376,18 +383,17 @@ class TestCrossImplementationParity(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        # Ensure Rust release binary is built
-        if not RUST_BIN.exists():
-            proc = subprocess.run(
-                ["cargo", "build", "--release", "--manifest-path", str(RUST_MANIFEST)],
-                capture_output=True,
-                text=True,
-                check=False,
+        # Always run fast incremental release build so Rust edits are never tested against a stale binary
+        proc = subprocess.run(
+            ["cargo", "build", "--release", "--quiet", "--manifest-path", str(RUST_MANIFEST)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to build Rust CLI:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to build Rust CLI:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-                )
         assert RUST_BIN.exists(), f"Rust binary not found at {RUST_BIN}"
 
         # Pre-generate deterministic audio payloads & fixtures in memory
@@ -926,6 +932,134 @@ class TestCrossImplementationParity(unittest.TestCase):
                     any(line.startswith(f"[ERR]  {missing_path}:") for line in err.splitlines()),
                     f"{impl} missing [ERR] for non-existent path: {err!r}",
                 )
+
+    def test_unpaired_surrogate_and_invalid_utf8_metadata_parity(self) -> None:
+        """Unpaired UTF-16 surrogates and invalid UTF-8 in metadata warn and emit identical raw audio."""
+        raw_audio = bytes([0xFF, 0xFB, 0x90, 0x64]) + bytes((i * 23 + 9) & 0xFF for i in range(4096))
+        surrogate_ncm = build_ncm(
+            rc4_key=b"unpaired-surrogate-key-01",
+            meta_json='{"musicName":"Bad \\uD83C Title","artist":[["Artist",1]],"album":"Album","format":"mp3"}',
+            cover_data=b"",
+            audio_data=raw_audio,
+        )
+        invalid_utf8_ncm = build_ncm(
+            rc4_key=b"invalid-utf8-meta-key-02",
+            raw_meta_plain=b'music:{"musicName":"\xff\xfe","format":"mp3"}',
+            cover_data=b"",
+            audio_data=raw_audio,
+        )
+
+        with workspace_temp_dir() as tmp:
+            surrogate_out: dict[str, bytes] = {}
+            utf8_out: dict[str, bytes] = {}
+            for impl in self.IMPLS:
+                work = tmp / impl
+                work.mkdir(parents=True)
+                surr_in = work / "surrogate.ncm"
+                utf8_in = work / "bad_utf8.ncm"
+                surr_in.write_bytes(surrogate_ncm)
+                utf8_in.write_bytes(invalid_utf8_ncm)
+
+                rc, out, err = run_cli(impl, [str(surr_in), str(utf8_in)])
+                self.assertEqual(rc, 0, f"{impl} failed: stdout={out!r} stderr={err!r}")
+                self.assertIn("Done: 2 converted, 0 skipped, 0 failed.", out.splitlines())
+                err_lines = err.splitlines()
+                self.assertIn(
+                    f"[WARN] {surr_in}: invalid metadata (continuing without tags)",
+                    err_lines,
+                    f"{impl} missing unpaired surrogate warning: {err!r}",
+                )
+                self.assertIn(
+                    f"[WARN] {utf8_in}: invalid metadata (continuing without tags)",
+                    err_lines,
+                    f"{impl} missing invalid UTF-8 warning: {err!r}",
+                )
+
+                surrogate_out[impl] = (work / "surrogate.mp3").read_bytes()
+                utf8_out[impl] = (work / "bad_utf8.mp3").read_bytes()
+                self.assertEqual(surrogate_out[impl], raw_audio, f"{impl} surrogate output mismatch")
+                self.assertEqual(utf8_out[impl], raw_audio, f"{impl} invalid UTF-8 output mismatch")
+
+            self.assertEqual(surrogate_out["node"], surrogate_out["python"])
+            self.assertEqual(surrogate_out["node"], surrogate_out["rust"])
+            self.assertEqual(utf8_out["node"], utf8_out["python"])
+            self.assertEqual(utf8_out["node"], utf8_out["rust"])
+
+    def test_same_path_input_output_refuses_overwrite(self) -> None:
+        """Running -f on a valid NCM file already named .mp3 fails cleanly and preserves the file."""
+        with workspace_temp_dir() as tmp:
+            for impl in self.IMPLS:
+                work = tmp / impl
+                work.mkdir(parents=True)
+                same_path = work / "same_name.mp3"
+                same_path.write_bytes(self.fixture_cjk_mp3)
+
+                for args in (["-f", str(same_path)], [str(same_path)]):
+                    rc, out, err = run_cli(impl, args)
+                    self.assertEqual(rc, 1, f"{impl} {args} expected exit 1, got {rc}")
+                    self.assertIn("Done: 0 converted, 0 skipped, 1 failed.", out.splitlines())
+                    self.assertIn(
+                        f"[ERR]  {same_path}: refusing to overwrite input file",
+                        err.splitlines(),
+                        f"{impl} {args} unexpected stderr: {err!r}",
+                    )
+                    self.assertEqual(
+                        same_path.read_bytes(),
+                        self.fixture_cjk_mp3,
+                        f"{impl} {args} modified source file!",
+                    )
+                    self.assertEqual(
+                        find_temp_artifacts(work),
+                        [],
+                        f"{impl} {args} leaked temp files: {find_temp_artifacts(work)}",
+                    )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows NTFS directory junction test")
+    def test_windows_ntfs_directory_junction_skipped(self) -> None:
+        """All three CLIs skip recursive Windows NTFS directory junctions without looping or failing."""
+        with workspace_temp_dir() as tmp:
+            outputs_by_impl: dict[str, dict[str, bytes]] = {}
+            for impl in self.IMPLS:
+                work = tmp / impl
+                sub = work / "sub"
+                sub.mkdir(parents=True)
+                (work / "top.ncm").write_bytes(self.fixture_cjk_mp3)
+                (sub / "nested.ncm").write_bytes(self.fixture_flac)
+                junction = sub / "loop_to_parent"
+
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junction), str(work)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    mk.returncode,
+                    0,
+                    f"mklink /J failed: stdout={mk.stdout!r} stderr={mk.stderr!r}",
+                )
+                try:
+                    rc, out, err = run_cli(impl, [str(work)], timeout=30)
+                    self.assertEqual(rc, 0, f"{impl} failed: stdout={out!r} stderr={err!r}")
+                    self.assertEqual(err, "", f"{impl} unexpected stderr: {err!r}")
+                    self.assertIn("Done: 2 converted, 0 skipped, 0 failed.", out.splitlines())
+                    outputs_by_impl[impl] = {
+                        "top": (work / "top.mp3").read_bytes(),
+                        "nested": (sub / "nested.flac").read_bytes(),
+                    }
+                finally:
+                    if junction.exists() or os.path.lexists(junction):
+                        try:
+                            os.rmdir(junction)
+                        except OSError:
+                            subprocess.run(
+                                ["cmd", "/c", "rmdir", str(junction)],
+                                capture_output=True,
+                                check=False,
+                            )
+
+            self.assertEqual(outputs_by_impl["node"], outputs_by_impl["python"])
+            self.assertEqual(outputs_by_impl["node"], outputs_by_impl["rust"])
 
     @unittest.skipUnless(sys.platform == "win32", "Windows .cmd wrapper test")
     def test_windows_cmd_wrappers_smoke(self) -> None:

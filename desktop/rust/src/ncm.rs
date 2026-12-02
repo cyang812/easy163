@@ -403,6 +403,43 @@ fn decrypt_in_place(buf: &mut [u8], stream_key: &[u8; 256], stream_mod: &mut usi
     *stream_mod = m;
 }
 
+fn is_same_file(input_path: &Path, output_path: &Path) -> bool {
+    if let (Ok(in_canon), Ok(out_canon)) = (fs::canonicalize(input_path), fs::canonicalize(output_path)) {
+        #[cfg(windows)]
+        {
+            if in_canon.to_string_lossy().to_lowercase()
+                == out_canon.to_string_lossy().to_lowercase()
+            {
+                return true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if in_canon == out_canon {
+                return true;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(&in_canon), fs::metadata(&out_canon))
+            {
+                if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        input_path.to_string_lossy().to_lowercase() == output_path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        input_path == output_path
+    }
+}
+
 pub fn convert_ncm_file(
     input_path: &Path,
     overwrite: bool,
@@ -443,6 +480,10 @@ pub fn convert_ncm_file(
         _ => Path::new("."),
     };
     let output_path = parent.join(&output_name);
+
+    if is_same_file(input_path, &output_path) {
+        return Err("refusing to overwrite input file".to_string());
+    }
 
     if !overwrite && output_path.exists() {
         return Ok(ConvertResult {
@@ -507,14 +548,8 @@ pub fn convert_ncm_file(
         out_file.flush().map_err(|e| e.to_string())?;
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &output_path) {
-        if overwrite && output_path.exists() {
-            fs::remove_file(&output_path).map_err(|e| e.to_string())?;
-            fs::rename(&tmp_path, &output_path).map_err(|e| e.to_string())?;
-        } else {
-            return Err(err.to_string());
-        }
-    }
+    drop(file);
+    fs::rename(&tmp_path, &output_path).map_err(|e| e.to_string())?;
     guard.disarm();
 
     Ok(ConvertResult {

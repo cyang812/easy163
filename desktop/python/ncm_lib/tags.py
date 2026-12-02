@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import struct
 
+MAX_ID3_TAG_SIZE = 0x0FFFFFFF
 MAX_FLAC_BLOCK_LEN = 0xFFFFFF
-MAX_FLAC_COVER_BYTES = MAX_FLAC_BLOCK_LEN - 64
+MAX_FLAC_COVER_BYTES = 16 * 1024 * 1024 - 64
 FLAC_VENDOR = b"ncm-convert"
 
 
@@ -64,15 +65,29 @@ def apply_mp3_tags(
         return audio
 
     frames: list[bytes] = []
+    total_len = 0
     if meta:
         if meta.get("title"):
-            frames.append(_build_id3_text_frame(b"TIT2", meta["title"]))
+            frame = _build_id3_text_frame(b"TIT2", meta["title"])
+            frames.append(frame)
+            total_len += len(frame)
         if meta.get("artist"):
-            frames.append(_build_id3_text_frame(b"TPE1", meta["artist"]))
+            frame = _build_id3_text_frame(b"TPE1", meta["artist"])
+            frames.append(frame)
+            total_len += len(frame)
         if meta.get("album"):
-            frames.append(_build_id3_text_frame(b"TALB", meta["album"]))
+            frame = _build_id3_text_frame(b"TALB", meta["album"])
+            frames.append(frame)
+            total_len += len(frame)
     if want_cover and cover is not None:
-        frames.append(_build_id3_apic_frame(cover))
+        apic_frame_len = 14 + len(cover[1].encode("ascii")) + len(cover[0])
+        if total_len + apic_frame_len <= MAX_ID3_TAG_SIZE:
+            frame = _build_id3_apic_frame(cover)
+            frames.append(frame)
+            total_len += len(frame)
+
+    if not frames or total_len > MAX_ID3_TAG_SIZE:
+        return audio
 
     frames_buf = b"".join(frames)
     header = b"ID3\x03\x00\x00" + _encode_synchsafe32(len(frames_buf))

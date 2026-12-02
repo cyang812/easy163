@@ -22,6 +22,27 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const MAX_KEY_BLOCK_LEN = 1024 * 1024;
 const CHUNK_SIZE = 65536;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function readExact(fd, length, position) {
   const buf = Buffer.allocUnsafe(length);
@@ -112,7 +133,8 @@ function decodeMetadata(rawMeta) {
   ) {
     throw new Error('missing music: prefix');
   }
-  const parsed = JSON.parse(decMeta.subarray(META_JSON_PREFIX.length).toString('utf8'));
+  const jsonText = UTF8_DECODER.decode(decMeta.subarray(META_JSON_PREFIX.length));
+  const parsed = JSON.parse(jsonText);
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('metadata JSON is not an object');
   }
@@ -128,6 +150,11 @@ function decodeMetadata(rawMeta) {
   }
   const artist = artistNames.join('/');
   const album = typeof parsed.album === 'string' ? parsed.album : '';
+  for (const val of [title, artist, album]) {
+    if (hasLoneSurrogate(val)) {
+      throw new Error('unpaired UTF-16 surrogate in metadata');
+    }
+  }
   let format = '';
   if (typeof parsed.format === 'string') {
     const lower = parsed.format.toLowerCase();
@@ -283,25 +310,41 @@ function writeAllSync(fd, buf) {
   }
 }
 
-function atomicReplace(tmpPath, outputPath, overwrite) {
+function isSameFile(inputPath, outputPath) {
+  let inReal;
+  let outReal;
   try {
-    fs.renameSync(tmpPath, outputPath);
-  } catch (err) {
-    if (
-      overwrite &&
-      (err.code === 'EEXIST' || err.code === 'EPERM' || err.code === 'EACCES')
-    ) {
-      fs.unlinkSync(outputPath);
-      fs.renameSync(tmpPath, outputPath);
-    } else {
-      throw err;
-    }
+    inReal = fs.realpathSync(inputPath);
+  } catch {
+    inReal = path.resolve(inputPath);
   }
+  try {
+    outReal = fs.realpathSync(outputPath);
+  } catch {
+    outReal = path.resolve(outputPath);
+  }
+  if (process.platform === 'win32') {
+    if (inReal.toLowerCase() === outReal.toLowerCase()) {
+      return true;
+    }
+  } else if (inReal === outReal) {
+    return true;
+  }
+  try {
+    const inStat = fs.statSync(inputPath, { bigint: true });
+    const outStat = fs.statSync(outputPath, { bigint: true });
+    if (inStat.dev === outStat.dev && inStat.ino === outStat.ino && inStat.ino !== 0n) {
+      return true;
+    }
+  } catch {
+    // destination does not exist or cannot be stat'd
+  }
+  return false;
 }
 
 export function convertNcmFile(inputPath, options = {}) {
   const { overwrite = false, noTags = false } = options;
-  const fd = fs.openSync(inputPath, 'r');
+  let fd = fs.openSync(inputPath, 'r');
   let tmpFd = null;
   let tmpPath = null;
 
@@ -325,6 +368,10 @@ export function convertNcmFile(inputPath, options = {}) {
     const stem = path.basename(inputPath, ext);
     const outputName = `${stem}.${format}`;
     const outputPath = path.join(dir, outputName);
+
+    if (isSameFile(inputPath, outputPath)) {
+      throw new Error('refusing to overwrite input file');
+    }
 
     if (!overwrite && fs.existsSync(outputPath)) {
       return { status: 'skip', outputPath, outputName, warnings };
@@ -374,7 +421,9 @@ export function convertNcmFile(inputPath, options = {}) {
 
     fs.closeSync(tmpFd);
     tmpFd = null;
-    atomicReplace(tmpPath, outputPath, overwrite);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, outputPath);
     tmpPath = null;
 
     return { status: 'ok', outputPath, outputName, warnings };
@@ -389,6 +438,8 @@ export function convertNcmFile(inputPath, options = {}) {
     }
     throw err;
   } finally {
-    fs.closeSync(fd);
+    if (fd !== null) {
+      fs.closeSync(fd);
+    }
   }
 }
