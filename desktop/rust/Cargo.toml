@@ -1,0 +1,11 @@
+[package]
+name = "ncm-convert"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
