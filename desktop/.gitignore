@@ -1,0 +1,3 @@
+rust/target/
+python/**/__pycache__/
+*.pyc
